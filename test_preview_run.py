@@ -16,6 +16,7 @@ import numpy as np
 
 from capture import CameraStream
 from preview_live import run_preview
+from safe_close import safe_close
 
 
 # ---------------------------------------------------------------------------
@@ -237,7 +238,7 @@ class TestRunPreviewResourceRelease(unittest.TestCase):
         except KeyboardInterrupt:
             pass
         finally:
-            recognizer.close()  # mirrors main()'s finally
+            safe_close(recognizer)  # mirrors main()'s finally
 
         # Camera thread should have stopped inside the `with` block
         self.assertFalse(stream.stats()["running"],
@@ -251,7 +252,7 @@ class TestRunPreviewResourceRelease(unittest.TestCase):
         args = _make_args(max_fps=100.0, seconds=0.2)
         with stream:
             run_preview(stream, recognizer, args, lambda f: 0xFF)
-        recognizer.close()
+        safe_close(recognizer)
         self.assertFalse(stream.stats()["running"])
         self.assertTrue(recognizer.closed)
 
