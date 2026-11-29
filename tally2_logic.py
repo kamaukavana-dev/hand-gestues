@@ -5,7 +5,6 @@ Strictly NO cv2, mediapipe, or camera dependencies.
 from collections import defaultdict
 
 from tally_logic import (
-    DEFAULT_TARGETS,
     PHASE_GET_READY,
     PHASE_HOLD,
     PHASE_RELAX,
@@ -19,14 +18,31 @@ from tally_logic import (
     summarize,
 )
 
+DEFAULT_TARGETS = (
+    "Open_Palm",
+    "Closed_Fist",
+    "Thumb_Up",
+    "Thumb_Down",
+    "Victory",
+    "Pointing_Up",
+    "ILoveYou",
+    "REST",
+)
+
+DEFAULT_TARGETS_TALLY2 = DEFAULT_TARGETS
+
 CAPTIONS = {
     "Open_Palm": "all five fingers spread, palm toward camera",
     "Closed_Fist": "fist toward camera",
     "Thumb_Up": "fist, thumb straight up",
+    "Thumb_Down": "fist, thumb straight down",
     "Victory": "index + middle in a V, palm toward camera",
     "Pointing_Up": "index finger up, other fingers curled",
+    "ILoveYou": "thumb, index and pinky extended; middle and ring curled; palm toward camera",
     "REST": "ordinary activity: type, reach for a drink, touch your face",
 }
+
+VALID_TARGETS = tuple(CAPTIONS.keys())
 
 PHASE_DURATIONS_TALLY2 = {
     PHASE_SETTLE: 0.6,
