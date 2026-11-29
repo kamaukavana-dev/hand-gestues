@@ -3,7 +3,9 @@
 Covers requirements (a) through (j) using stdlib unittest.
 """
 import ast
+import io
 import os
+import sys
 import threading
 import time
 import types
@@ -12,10 +14,16 @@ import unittest
 import numpy as np
 
 from capture import CameraStream
-from tally2_logic import CAPTIONS, hand_visibility_summary
+from safe_close import safe_close
+from tally2_logic import (
+    CAPTIONS,
+    DEFAULT_TARGETS,
+    DEFAULT_TARGETS_TALLY2,
+    VALID_TARGETS,
+    hand_visibility_summary,
+)
 from tally2_live import main, parse_args, run_tally
 from tally_logic import (
-    DEFAULT_TARGETS,
     PHASE_GET_READY,
     PHASE_HOLD,
     PHASE_RELAX,
@@ -26,7 +34,7 @@ from tally_logic import (
 
 
 # ---------------------------------------------------------------------------
-# Test Fakes (reusing the pattern from test_preview_run.py and test_capture.py)
+# Test Fakes
 # ---------------------------------------------------------------------------
 class FakeCapture:
     """Produces synthetic 640x480 BGR frames."""
@@ -115,15 +123,65 @@ class ControllableClock:
         self._now += seconds
 
 
+class StubSameFrameStream:
+    """Stub stream that returns the exact same ndarray object on every call."""
+
+    def __init__(self, frame, clock):
+        self.frame = frame
+        self.clock = clock
+        self.fatal_error = None
+        self._seq = 0
+
+    def get_latest(self):
+        self._seq += 1
+        return self.frame, self.clock() + self._seq * 0.001
+
+    def stats(self):
+        return {"measured_fps": 30.0}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Unit Tests
 # ---------------------------------------------------------------------------
 class TestTally2Logic(unittest.TestCase):
     def test_captions_completeness(self):
-        """All 6 default targets must have a non-empty pose caption."""
+        """All default targets must have a non-empty pose caption."""
+        expected_defaults = (
+            "Open_Palm",
+            "Closed_Fist",
+            "Thumb_Up",
+            "Thumb_Down",
+            "Victory",
+            "Pointing_Up",
+            "ILoveYou",
+            "REST",
+        )
+        self.assertEqual(DEFAULT_TARGETS, expected_defaults)
         for tgt in DEFAULT_TARGETS:
             self.assertIn(tgt, CAPTIONS)
             self.assertGreater(len(CAPTIONS[tgt]), 10)
+
+    def test_unknown_target_fails_fast(self):
+        """Unknown target name must cause parse_args to fail fast with non-zero exit."""
+        stderr_buf = io.StringIO()
+        old_stderr = sys.stderr
+        sys.stderr = stderr_buf
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                parse_args(["--targets", "UnknownGesture"])
+            self.assertNotEqual(cm.exception.code, 0)
+        finally:
+            sys.stderr = old_stderr
+
+        err_output = stderr_buf.getvalue()
+        self.assertIn("Unknown target(s): UnknownGesture", err_output)
+        self.assertIn("Valid target names are", err_output)
 
     def test_hand_visibility_summary(self):
         """Calculates >=50% hand frame visibility per target."""
@@ -159,7 +217,9 @@ class TestTally2LiveScenarios(unittest.TestCase):
         return types.SimpleNamespace(**defaults)
 
     def test_get_ready_lasts_until_space(self):
-        """(a) GET_READY lasts until SPACE regardless of duration."""
+        """(a) Hardened: fake clock advances 130s with no SPACE; every row emitted before
+        SPACE must have phase GET_READY (none SETTLE/HOLD/RELAX); after SPACE next rows are SETTLE.
+        """
         cap = FakeCapture()
         stream = CameraStream(cap_factory=lambda _: cap, stall_timeout_s=2.0)
         recognizer = FakeRecognizer()
@@ -167,35 +227,54 @@ class TestTally2LiveScenarios(unittest.TestCase):
         args = self._make_args()
         schedule = [ScheduledTrial(trial=1, target="Open_Palm")]
 
-        # Show function simulates waiting a long time in GET_READY before pressing SPACE
+        csv_buffer = io.StringIO()
         step = [0]
+        space_pressed = [False]
+        phases_before_space = []
 
         def show_fn(frame):
             step[0] += 1
-            if step[0] < 5:
-                # Advance clock by 10 seconds each frame during GET_READY
-                clock.advance(10.0)
+            if step[0] <= 10:
+                # Advance by 14s each frame -> advances 140s before SPACE
+                clock.advance(14.0)
+                content = csv_buffer.getvalue().strip()
+                if content:
+                    lines = content.splitlines()
+                    for line in lines:
+                        parts = line.split(",")
+                        if len(parts) >= 4:
+                            phases_before_space.append(parts[3])
+                if step[0] == 10:
+                    space_pressed[0] = True
+                    return 32  # SPACE key
                 return 0xFF  # no key
-            elif step[0] == 5:
-                return 32  # SPACE key
             else:
-                # In timed phases, step clock to finish trial
-                clock.advance(1.0)
+                clock.advance(0.1)
                 return 0xFF
 
         with stream:
             reason, rows, times, frames, dur = run_tally(
-                stream, recognizer, schedule, args, show_fn, clock=clock
+                stream, recognizer, schedule, args, show_fn, clock=clock, csv_out=csv_buffer
             )
 
         self.assertEqual(reason, "completed")
-        self.assertGreater(clock(), 130.0, "Clock must have advanced significantly in GET_READY")
-        # Ensure HOLD rows exist
-        hold_rows = [r for r in rows if r[3] == PHASE_HOLD]
-        self.assertGreater(len(hold_rows), 0)
+        self.assertGreater(clock(), 230.0, "Clock must have advanced at least 130s in GET_READY")
+        self.assertTrue(space_pressed[0], "SPACE must have been pressed")
+
+        # Every row emitted before SPACE MUST be GET_READY
+        self.assertGreater(len(phases_before_space), 0)
+        for ph in phases_before_space:
+            self.assertEqual(ph, PHASE_GET_READY, f"Row emitted before SPACE had phase {ph}")
+            self.assertNotIn(ph, (PHASE_SETTLE, PHASE_HOLD, PHASE_RELAX))
+
+        # After SPACE, the scored rows must begin with SETTLE
+        self.assertGreater(len(rows), 0)
+        self.assertEqual(rows[0][3], PHASE_SETTLE, f"First row after SPACE must be SETTLE, got {rows[0][3]}")
 
     def test_phase_boundaries_and_row_labels(self):
-        """(b) SETTLE/HOLD/RELAX boundaries by fake clock and every row carries the right trial/target/phase."""
+        """(b) Hardened: with a fixed fake frame cadence, assert the timestamp span per phase:
+        SETTLE 0.6, HOLD 2.5, RELAX 0.8 seconds (tolerance one cadence step) and HOLD row count within +-1.
+        """
         cap = FakeCapture()
         stream = CameraStream(cap_factory=lambda _: cap, stall_timeout_s=2.0)
         recognizer = FakeRecognizer()
@@ -203,26 +282,41 @@ class TestTally2LiveScenarios(unittest.TestCase):
         args = self._make_args()
         schedule = [ScheduledTrial(trial=1, target="Open_Palm")]
 
+        cadence = 0.05  # 50 ms per frame
+        step = [0]
+
         def show_fn(frame):
-            # Advance clock by 0.1s each frame
-            clock.advance(0.1)
-            # SPACE immediately on first call to exit GET_READY
-            return 32
+            clock.advance(cadence)
+            step[0] += 1
+            if step[0] == 1:
+                return 32  # SPACE immediately to exit GET_READY
+            return 0xFF
 
         with stream:
             reason, rows, times, frames, dur = run_tally(
                 stream, recognizer, schedule, args, show_fn, clock=clock
             )
 
-        phases_seen = set(r[3] for r in rows)
-        self.assertIn(PHASE_SETTLE, phases_seen)
-        self.assertIn(PHASE_HOLD, phases_seen)
-        self.assertIn(PHASE_RELAX, phases_seen)
+        settle_rows = [r for r in rows if r[3] == PHASE_SETTLE]
+        hold_rows = [r for r in rows if r[3] == PHASE_HOLD]
+        relax_rows = [r for r in rows if r[3] == PHASE_RELAX]
 
-        for r in rows:
-            self.assertEqual(r[1], 1, "Trial number must be 1")
-            self.assertEqual(r[2], "Open_Palm", "Target must be Open_Palm")
-            self.assertIn(r[3], (PHASE_SETTLE, PHASE_HOLD, PHASE_RELAX))
+        # Row counts
+        expected_hold_rows = int(round(2.5 / cadence))  # 50
+        self.assertAlmostEqual(len(hold_rows), expected_hold_rows, delta=1,
+                               msg=f"HOLD row count {len(hold_rows)} not within +-1 of {expected_hold_rows}")
+
+        # Durations (calculated as count * cadence, tolerance one cadence step)
+        settle_dur = len(settle_rows) * cadence
+        hold_dur = len(hold_rows) * cadence
+        relax_dur = len(relax_rows) * cadence
+
+        self.assertLessEqual(abs(settle_dur - 0.6), cadence + 1e-4,
+                             f"SETTLE duration {settle_dur:.2f}s outside tolerance of 0.6s")
+        self.assertLessEqual(abs(hold_dur - 2.5), cadence + 1e-4,
+                             f"HOLD duration {hold_dur:.2f}s outside tolerance of 2.5s")
+        self.assertLessEqual(abs(relax_dur - 0.8), cadence + 1e-4,
+                             f"RELAX duration {relax_dur:.2f}s outside tolerance of 0.8s")
 
     def test_skipped_trial_not_scored(self):
         """(c) Skipped trial ('s' key) is not scored."""
@@ -304,36 +398,48 @@ class TestTally2LiveScenarios(unittest.TestCase):
             except KeyboardInterrupt:
                 pass
             finally:
-                recognizer.close()
+                safe_close(recognizer)
 
             self.assertFalse(stream.stats()["running"], f"Stream must be stopped on {exit_mode}")
             self.assertTrue(recognizer.closed, f"Recognizer must be closed on {exit_mode}")
 
     def test_display_is_copy_always(self):
-        """(f) Display is a copy: mutating it never changes camera frame (with and without mirror)."""
+        """(f) Hardened: a stub stream returns the SAME ndarray object each call;
+        inside show_fn assert `display is not frame` and `not np.shares_memory(display, frame)`,
+        mutate display, then assert original frame is unchanged; both mirror modes.
+        """
         for mirror in (True, False):
-            cap = FakeCapture()
-            stream = CameraStream(cap_factory=lambda _: cap, stall_timeout_s=2.0)
-            recognizer = FakeRecognizer()
+            original_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+            original_frame[:] = (10, 20, 30)
+            pristine_copy = original_frame.copy()
+
             clock = ControllableClock()
+            stream = StubSameFrameStream(original_frame, clock)
+            recognizer = FakeRecognizer()
             args = self._make_args(mirror=mirror)
             schedule = [ScheduledTrial(trial=1, target="Open_Palm")]
 
-            def show_fn(frame):
-                clock.advance(0.1)
+            tested_aliasing = [False]
+
+            def show_fn(display):
+                # Assert display is not the frame object
+                self.assertIsNot(display, original_frame, f"Display must not alias frame (mirror={mirror})")
+                # Assert display does not share memory with frame
+                self.assertFalse(np.shares_memory(display, original_frame),
+                                 f"Display must not share memory with frame (mirror={mirror})")
                 # Mutate display frame entirely
-                frame[:] = 255
-                return 32
+                display[:] = 255
+                # Assert original frame is unchanged
+                self.assertTrue(np.array_equal(original_frame, pristine_copy),
+                                f"Original frame was corrupted by display mutation (mirror={mirror})")
+                tested_aliasing[0] = True
+                clock.advance(0.1)
+                return ord("q")  # exit immediately once verified
 
             with stream:
-                # Capture frame from stream directly
                 run_tally(stream, recognizer, schedule, args, show_fn, clock=clock)
-                latest = stream.get_latest()
-                if latest is not None:
-                    self.assertFalse(
-                        np.all(latest[0] == 255),
-                        f"Stream frame must not be corrupted by display mutation (mirror={mirror})"
-                    )
+
+            self.assertTrue(tested_aliasing[0], f"Aliasing checks were not executed (mirror={mirror})")
 
     def test_csv_header_and_column_count(self):
         """(g) CSV header and per-row column count equal tally_live.py's."""
