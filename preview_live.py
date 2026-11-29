@@ -23,6 +23,7 @@ import psutil
 from capture import CameraStream
 from gesture_logic import MonotonicMs, RateLimiter, classify
 from preview_logic import HAND_CONNECTIONS, clipped, hud_lines, to_pixel
+from safe_close import safe_close
 
 # ---------------------------------------------------------------------------
 # Drawing constants
@@ -235,7 +236,7 @@ def main():
     except KeyboardInterrupt:
         print("\nKeyboardInterrupt — releasing resources.")
     finally:
-        recognizer.close()
+        safe_close(recognizer)
         cv2.destroyAllWindows()
         print("Recognizer closed. Windows destroyed.")
 

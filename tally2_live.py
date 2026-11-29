@@ -18,13 +18,15 @@ import psutil
 from capture import CameraStream
 from gesture_logic import MonotonicMs, RateLimiter, classify
 from preview_logic import HAND_CONNECTIONS, clipped, to_pixel
+from safe_close import safe_close
 from tally2_logic import (
     CAPTIONS,
+    DEFAULT_TARGETS,
     PHASE_DURATIONS_TALLY2,
+    VALID_TARGETS,
     hand_visibility_summary,
 )
 from tally_logic import (
-    DEFAULT_TARGETS,
     PHASE_GET_READY,
     PHASE_HOLD,
     PHASE_RELAX,
@@ -90,7 +92,7 @@ def parse_args(argv=None):
         "--targets",
         type=str,
         default=",".join(DEFAULT_TARGETS),
-        help="Comma-separated target list (default: 6 standard targets)",
+        help=f"Comma-separated target list (default: {','.join(DEFAULT_TARGETS)})",
     )
     parser.add_argument(
         "--out",
@@ -118,7 +120,18 @@ def parse_args(argv=None):
         action="store_false",
         help="Disable horizontal mirror",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+
+    # Fail fast if an unknown target name is specified
+    parsed_targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    invalid_targets = [t for t in parsed_targets if t not in VALID_TARGETS]
+    if invalid_targets:
+        valid_names_str = ", ".join(DEFAULT_TARGETS)
+        parser.error(
+            f"Unknown target(s): {', '.join(invalid_targets)}. Valid target names are: {valid_names_str}"
+        )
+    args.target_list = parsed_targets
+    return args
 
 
 def extract_landmarks(result):
@@ -313,7 +326,6 @@ def run_tally(stream, recognizer, schedule, args, show_fn, clock=time.monotonic,
         # Phase 1: GET_READY — indefinite until SPACE key (32)
         # 's' skips trial; 'q'/27 quits
         skip_trial = False
-        user_quit = False
 
         while True:
             if stream.fatal_error:
@@ -520,7 +532,7 @@ def main(argv=None, cap_factory=None, recognizer_factory=None, show_fn=None, clo
         sys.stderr.write(f"Error: model file not found at {model_path}\n")
         sys.exit(1)
 
-    targets = [t.strip() for t in args.targets.split(",")] if args.targets else list(DEFAULT_TARGETS)
+    targets = args.target_list
     schedule = build_schedule(targets=targets, trials=args.trials, seed=args.seed)
 
     csv_file = None
@@ -570,10 +582,7 @@ def main(argv=None, cap_factory=None, recognizer_factory=None, show_fn=None, clo
     except KeyboardInterrupt:
         print("\nTally interrupted by user.")
     finally:
-        try:
-            recognizer.close()
-        except Exception:
-            pass
+        safe_close(recognizer)
         if show_fn is None:
             cv2.destroyAllWindows()
         if csv_file is not None:
